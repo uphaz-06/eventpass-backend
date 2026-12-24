@@ -38,7 +38,7 @@ async function start() {
   }
   await mongoose.connect(process.env.MONGO_URI);
   console.log('Connected to MongoDB');
-  app.listen(PORT, () => {
+  app.listen(PORT, '0.0.0.0', () => {
     console.log(`EventPass API listening on port ${PORT} (PAYMENT_MODE=${getPaymentMode()})`);
   });
 }

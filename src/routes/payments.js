@@ -16,10 +16,15 @@ function getBaseUrl(req) {
 }
 
 function escapeHtml(str) {
-  return String(str).replace(/[&<>"']/g, (c) => {
-    const map = { '&': '&', '<': '<', '>': '>', '"': '"', "'": ''' };
-    return map[c];
-  });
+  const amp = String.fromCharCode(38);
+  const map = {
+    '&': amp + 'amp;',
+    '<': amp + 'lt;',
+    '>': amp + 'gt;',
+    '"': amp + 'quot;',
+    "'": amp + '#39;',
+  };
+  return String(str).replace(/[&<>"']/g, (c) => map[c]);
 }
 
 router.post('/initiate', requireAuth, async (req, res) => {
