@@ -5,9 +5,12 @@ const { requireAuth, requireAdmin } = require('../middleware/auth');
 const router = express.Router();
 
 router.get('/mine', requireAuth, async (req, res) => {
-  const tickets = await Ticket.find({ userId: req.user.id, paymentStatus: 'PAID' })
+  const tickets = await Ticket.find({
+    userId: req.user.id,
+    paymentStatus: { $in: ['AWAITING_VERIFICATION', 'PAID', 'FAILED'] },
+  })
     .populate('eventId')
-    .sort({ paidAt: -1 });
+    .sort({ updatedAt: -1 });
   return res.json({ tickets });
 });
 

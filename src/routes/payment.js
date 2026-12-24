@@ -1,5 +1,0 @@
-PORT=5000
-MONGO_URI=your_finished_mongodb_atlas_connection_string
-JWT_SECRET=paste_the_64_char_hex_here
-PUBLIC_BASE_URL=http://localhost:5000
-PAYMENT_MODE=mock

@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Event = require('../models/Event');
 const Ticket = require('../models/Ticket');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, requireAdmin } = require('../middleware/auth');
 const { getPaymentMode, createPaymentSession, verifyPaymentSession } = require('../services/payment');
 
 const router = express.Router();
@@ -240,6 +240,198 @@ router.get('/callback', (_req, res) => {
 
 router.get('/cancel', (_req, res) => {
   return res.send('<html><body style="font-family:system-ui;background:#0f172a;color:#fff;padding:40px;text-align:center;"><h2>Payment cancelled</h2><p>Returning to event details...</p></body></html>');
+});
+
+// --- Raast P2P Real Transfer + Admin TID Verification ---
+router.post('/raast/initiate', requireAuth, async (req, res) => {
+  try {
+    const iban = (process.env.RAAST_IBAN || '').trim();
+    const raastId = (process.env.RAAST_ID || '').trim();
+    const accountTitle = (process.env.RAAST_ACCOUNT_TITLE || '').trim();
+    const bankName = (process.env.RAAST_BANK_NAME || 'NayaPay').trim();
+
+    if (!iban && !raastId) {
+      return res.status(503).json({
+        message: 'Raast receiver details are missing. Set RAAST_IBAN or RAAST_ID in Railway Variables.',
+      });
+    }
+
+    const { eventId } = req.body;
+    const quantity = Number(req.body.quantity || 1);
+
+    if (!mongoose.isValidObjectId(eventId)) {
+      return res.status(400).json({ message: 'Invalid event ID.' });
+    }
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 5) {
+      return res.status(400).json({ message: 'Quantity must be an integer between 1 and 5.' });
+    }
+
+    const event = await Event.findById(eventId);
+    if (!event) {
+      return res.status(404).json({ message: 'Event not found.' });
+    }
+    if (event.availableSeats < quantity) {
+      return res.status(409).json({ message: 'Not enough seats remaining.' });
+    }
+
+    const amountPKR = event.pricePKR * quantity;
+    const ticket = await Ticket.create({
+      userId: req.user.id,
+      eventId: event._id,
+      quantity,
+      amountPKR,
+      paymentProvider: 'raast',
+      paymentStatus: 'PENDING',
+      status: 'PENDING',
+    });
+
+    return res.status(201).json({
+      ticketId: String(ticket._id),
+      amountPKR,
+      quantity,
+      eventTitle: event.title,
+      paymentDetails: { bankName, accountTitle, raastId, iban },
+    });
+  } catch (err) {
+    console.error('Raast initiate error:', err.message);
+    return res.status(500).json({ message: 'Could not start Raast payment order.' });
+  }
+});
+
+router.post('/raast/submit-tid', requireAuth, async (req, res) => {
+  try {
+    const { ticketId } = req.body;
+    const tid = String(req.body.tid || '').trim().toUpperCase().replace(/\s+/g, '');
+    const senderInfo = String(req.body.senderInfo || '').trim().slice(0, 80);
+
+    if (!mongoose.isValidObjectId(ticketId)) {
+      return res.status(400).json({ message: 'Invalid ticketId.' });
+    }
+    if (!/^[A-Z0-9-]{6,40}$/.test(tid)) {
+      return res.status(400).json({
+        message: 'Enter a valid Transaction ID (6-40 letters, digits, or hyphens).',
+      });
+    }
+
+    const ticket = await Ticket.findOne({
+      _id: ticketId,
+      userId: req.user.id,
+      paymentProvider: 'raast',
+    });
+    if (!ticket) {
+      return res.status(404).json({ message: 'Order not found.' });
+    }
+    if (ticket.paymentStatus !== 'PENDING') {
+      return res.status(409).json({
+        message: `Order is already in status ${ticket.paymentStatus}.`,
+      });
+    }
+
+    ticket.paymentRef = tid;
+    ticket.senderInfo = senderInfo;
+    ticket.paymentStatus = 'AWAITING_VERIFICATION';
+    ticket.submittedAt = new Date();
+    await ticket.save();
+    await ticket.populate('eventId');
+
+    return res.json({ message: 'Payment proof submitted for verification.', ticket });
+  } catch (err) {
+    if (err.code === 11000) {
+      return res.status(409).json({
+        message: 'This Transaction ID (TID) has already been used for another ticket.',
+      });
+    }
+    console.error('Raast submit-tid error:', err.message);
+    return res.status(500).json({ message: 'Could not submit Transaction ID.' });
+  }
+});
+
+router.get('/raast/pending', requireAuth, requireAdmin, async (_req, res) => {
+  const tickets = await Ticket.find({
+    paymentProvider: 'raast',
+    paymentStatus: 'AWAITING_VERIFICATION',
+  })
+    .populate('eventId', 'title venue date pricePKR availableSeats')
+    .populate('userId', 'name email')
+    .sort({ submittedAt: 1 });
+
+  return res.json({ tickets });
+});
+
+router.patch('/raast/:ticketId/review', requireAuth, requireAdmin, async (req, res) => {
+  const { ticketId } = req.params;
+  const action = String(req.body.action || '').trim().toLowerCase();
+  const note = String(req.body.note || '').trim().slice(0, 200);
+
+  if (!mongoose.isValidObjectId(ticketId)) {
+    return res.status(400).json({ message: 'Invalid ticketId.' });
+  }
+  if (action !== 'approve' && action !== 'reject') {
+    return res.status(400).json({ message: 'action must be approve or reject.' });
+  }
+
+  if (action === 'reject') {
+    const rejected = await Ticket.findOneAndUpdate(
+      { _id: ticketId, paymentStatus: 'AWAITING_VERIFICATION' },
+      {
+        $set: {
+          paymentStatus: 'FAILED',
+          reviewNote: note || 'Transfer not confirmed for the submitted TID.',
+          reviewedAt: new Date(),
+        },
+        $unset: { paymentRef: 1 },
+      },
+      { returnDocument: 'after' }
+    ).populate('eventId', 'title venue date');
+
+    if (!rejected) {
+      return res.status(409).json({ message: 'Ticket is no longer awaiting verification.' });
+    }
+    return res.json({ message: 'Payment rejected.', ticket: rejected });
+  }
+
+  const claimed = await Ticket.findOneAndUpdate(
+    { _id: ticketId, paymentStatus: 'AWAITING_VERIFICATION' },
+    { $set: { paymentStatus: 'PROCESSING' } },
+    { returnDocument: 'after' }
+  );
+  if (!claimed) {
+    return res.status(409).json({ message: 'Ticket is no longer awaiting verification.' });
+  }
+
+  try {
+    const updatedEvent = await Event.findOneAndUpdate(
+      { _id: claimed.eventId, availableSeats: { $gte: claimed.quantity } },
+      { $inc: { availableSeats: -claimed.quantity } },
+      { returnDocument: 'after' }
+    );
+    if (!updatedEvent) {
+      claimed.paymentStatus = 'FAILED';
+      claimed.reviewNote = 'Event sold out before payment approval.';
+      claimed.reviewedAt = new Date();
+      await claimed.save();
+      return res.status(409).json({ message: 'Event sold out before approval.' });
+    }
+
+    claimed.paymentStatus = 'PAID';
+    claimed.status = 'VALID';
+    claimed.qrToken = crypto.randomUUID();
+    claimed.paidAt = new Date();
+    claimed.reviewedAt = new Date();
+    claimed.reviewNote = note || 'Transfer verified in Raast account.';
+    await claimed.save();
+    await claimed.populate('eventId', 'title venue date');
+    await claimed.populate('userId', 'name email');
+
+    return res.json({ message: 'Payment approved and QR pass issued!', ticket: claimed });
+  } catch (err) {
+    await Ticket.updateOne(
+      { _id: claimed._id, paymentStatus: 'PROCESSING' },
+      { $set: { paymentStatus: 'AWAITING_VERIFICATION' } }
+    ).catch(() => {});
+    console.error('Raast approve error:', err.message);
+    return res.status(500).json({ message: 'Could not approve payment.' });
+  }
 });
 
 module.exports = router;
